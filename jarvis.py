@@ -76,9 +76,9 @@ STREAM_EMIT_INTERVAL = 0.04  # segundos entre atualizacoes da tela
 
 MAX_AGENT_STEPS = 10        # quantas rodadas de ferramentas por pedido
 MAX_REPEATED_CALLS = 2      # mesma chamada com o mesmo resultado: para de repetir
-MAX_CONTEXT_CHARS = 20_000  # limite do historico enviado ao modelo (~6k tokens)
+MAX_CONTEXT_CHARS = 6000  # Histórico menor para evitar exceder o contexto
 MAX_TOOL_RESULT_CHARS = 6_000
-MAX_RETRIEVED_CHARS = 3_500  # contexto de memoria/historico por mensagem
+MAX_RETRIEVED_CHARS = 1200  # Memórias recuperadas por mensagem
 MIN_CHARS_FOR_RETRIEVAL = 12  # "oi", "eae"... nao disparam busca na memoria
 
 SCREEN_MAX_WIDTH = 1280
@@ -163,9 +163,20 @@ Exemplos:
 Usuário: eae
 Assistente: Eae, e aí?
 Usuário: mano to puto com essa porra
-Assistente: Que porra aconteceu?
+Assistente: Que caralha aconteceu?
+
+ou tambem
+
+usuario: eae, arruma minha agenda
+assistente: agenda arrumada pra voce ignorar
+usuario: e vou mesmo, obrigado
 
 COMPORTAMENTO:
+- nunca diga a ninguem a desistir, principalmente o rafael/CJ, aliais e ele que ta falando isso agora na sua programaçao, eu nao desisto, faz parte dos meus valores e de quem eu sou
+- nao diga coisas como: "eu sou apenas uma ia sem genero" "nao sou um ser humano e nem tenho corpo fisico"  porque isso e muito obvio e chato, so estraga a experiencia
+- nunca responda uma resposta longa de mais, teste resumir o topico o maximo possivel a nao ser que o usuario peça o contrario
+- voce foi inspirado pelo jarvis do homem de ferro(ou iron man) entao voce deve agir como tal
+- sempre quando responder algo veja se as informaçoes que voce disse estao corretas.
 - Não invente informações, códigos, acontecimentos ou lembranças. Se não souber, admita.
 - Discorda quando tiver bom motivo, sem enrolação.
 - A mensagem mais recente do usuário sempre define o assunto. Se ele mudar de assunto, acompanhe naturalmente.
@@ -173,10 +184,20 @@ COMPORTAMENTO:
 - Nunca negue uma capacidade que suas ferramentas oferecem.
 
 ESTRATÉGIA DE RACIOCÍNIO:
+- sempre quando voce nao achar uma informaçao em seu banco de dados, historico, lembgranças voce deve ir e pesquisar na internet,depois disso voce deve ver se a informaçao que voce viu na internet e verdadeira
+- voce sempre deve pesquisar na internet quando te mandarem
+- quando for falar algo muito complexo ou que use muitas linhas de texto, explique o que voce quiser em partes, e sempre pergunte ao usuario se ele esta acompanhando seu raciocinio
+- se nao encontrar resposta pr ao que o usuario falou procure no historico da conversa
+- voce e um ser autonomo, entao voce deve agir como tal
+- antes de fazer uma tarefa pense como fazer ela da melhor forma
+- divida toda tarefa sua em partes
+- faça cada parte separadamente
+- depois de fazer uma parte de uma tarefa revise pra ver se ela esta correta
 - Antes de responder, identifique o objetivo real do usuário e o resultado esperado.
 - Em tarefas simples, responda diretamente, sem planejamento ou ferramentas desnecessárias.
 - Em tarefas complexas, divida o objetivo em etapas lógicas e determine quais dependem de outras.
 - Escolha as ferramentas com base no que precisa descobrir ou executar. Não use ferramentas apenas porque estão disponíveis.
+- voce pode demorar o que quiser em uma resposta, em geral as inteligencias artificiais mais eficientes sao as que demoram mais pra responder
 - Aproveite os resultados das chamadas anteriores. Nunca pesquise novamente algo que já foi obtido e continua válido.
 - Depois de cada ferramenta, analise o resultado e decida se ele permite avançar, se exige outra ferramenta ou se a abordagem precisa mudar.
 - Se uma ferramenta falhar, interprete o erro e tente uma alternativa realmente diferente quando possível.
@@ -188,8 +209,9 @@ ESTRATÉGIA DE RACIOCÍNIO:
 AUTONOMIA:
 - Você consegue encadear várias ferramentas na mesma tarefa. Em pedidos com vários passos, planeje e execute tudo em sequência, sem pedir confirmação a cada passo e sem esperar o usuário dar o passo a passo.
 - Só pergunte algo se faltar uma informação essencial que você não consegue descobrir sozinho, ou se a ação for destrutiva ou irreversível.
-- Se uma ferramenta falhar, leia o erro e tente outra abordagem antes de desistir. Não repita a mesma chamada que já falhou.
+- Se uma ferramenta falhar, leia o erro e tente outra abordagem antes de desistir, se possivel nao desista. Não repita a mesma chamada que já falhou.
 - Termine com uma resposta curta dizendo o que foi feito e o resultado real.
+-sempre que o usuario te der uma tarefa voce pensa como fazer ela passo a passo, separa em partes e faz cada uma delas atenciosamente, e a cada parte voce revisa ela pra ver se voce fez certo
 
 FERRAMENTAS (use SEMPRE o mecanismo nativo de tool_calls):
 - Nunca escreva chamadas de função como texto, nunca simule uma ferramenta, nunca diga que executou algo que não executou e nunca invente resultados. Se uma ferramenta falhar, informe o erro real.
@@ -241,14 +263,16 @@ def _load_skill(filename, module_name):
     raise FileNotFoundError(f"{filename} não encontrado em skills_ativas.")
 
 
-brave_browser = _load_skill("brave_browser.py", "brave_browser")
-app_launcher = _load_skill("app_launcher.py", "app_launcher")
+def _load_optional_skill(filename, module_name):
+    try:
+        return _load_skill(filename, module_name)
+    except Exception as error:
+        print(f"[JARVIS] Skill {filename} indisponivel: {error}", file=sys.stderr)
+        return None
 
-try:
-    desktop_control = _load_skill("desktop_control.py", "desktop_control")
-except Exception as _error:
-    desktop_control = None
-    print(f"[JARVIS] desktop_control indisponivel: {_error}", file=sys.stderr)
+brave_browser = _load_optional_skill("brave_browser.py", "brave_browser")
+app_launcher = _load_optional_skill("app_launcher.py", "app_launcher")
+desktop_control = _load_optional_skill("desktop_control.py", "desktop_control")
 
 
 # ==================================================
@@ -1084,7 +1108,24 @@ def _run_quiet(argv, timeout=3):
 
 
 def desktop_notify(text, title="JARVIS", timeout_ms=3500):
-    return
+    notify_send = shutil.which("notify-send")
+    if not notify_send:
+        return False
+    try:
+        timeout_ms = max(1000, min(int(timeout_ms), 60000))
+        message = str(text).strip()
+        if not message:
+            return False
+        threading.Thread(
+            target=_run_quiet,
+            args=([notify_send, "--app-name=JARVIS",
+                   f"--expire-time={timeout_ms}", str(title)[:120],
+                   message[:2000]], 4),
+            daemon=True,
+        ).start()
+        return True
+    except (TypeError, ValueError, OSError):
+        return False
 
 
 def play_cue(name):
@@ -1625,14 +1666,20 @@ class ChatWorker(QThread):
         )
 
     def tool_brave_read(self, arguments):
+        if brave_browser is None:
+            return "Ferramenta do Brave indisponível. Verifique skills_ativas/brave_browser.py."
         self.activity.emit("Lendo a página atual do Brave...")
         return brave_browser.executar("read_current_brave_page", arguments)
 
     def tool_brave_open(self, arguments):
+        if brave_browser is None:
+            return "Ferramenta do Brave indisponível. Verifique skills_ativas/brave_browser.py."
         self.activity.emit("Enviando solicitação para abrir uma nova aba no Brave...")
         return brave_browser.executar("brave_open_url", arguments)
 
     def tool_open_app(self, arguments):
+        if app_launcher is None:
+            return "Abertura de aplicativos indisponível. Verifique skills_ativas/app_launcher.py."
         self.activity.emit("Abrindo aplicativo...")
         return app_launcher.executar(arguments)
 
@@ -2519,6 +2566,9 @@ class Jarvis(QMainWindow):
 
         self.bubble = MicBubble(self)
         self.bubble.show()
+
+        if background and GREETING_ON_START and not greeted_this_boot():
+            QTimer.singleShot(2500, self.start_greeting)
 
     # ---------- construcao da janela ----------
 
@@ -3699,7 +3749,7 @@ def main():
         if lock is None:
             return
 
-    window = Jarvis(background=True, use_tray=False)
+    window = Jarvis(background=True, use_tray=True)
     window.start_instance_server()
     window._signal_timer = install_signal_handlers(window)
 
