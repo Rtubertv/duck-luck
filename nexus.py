@@ -3926,7 +3926,7 @@ def run_self_check():
          "Instale/ative o driver NVIDIA se quiser monitorar a GPU.")
 
     section("7. Controle do desktop")
-    line(desktop_control is not None, "Skill desktop_control carregada",
+    line("desktop_control" in skill_manager.modules, "Skill desktop_control carregada",
          "Copie desktop_control.py para skills_ativas/")
     line(bool(shutil.which("xdotool")), "xdotool", "sudo apt install xdotool")
     line(bool(shutil.which("playerctl")), "playerctl", "sudo apt install playerctl")
@@ -3937,8 +3937,12 @@ def run_self_check():
         ["pgrep", "-af", "nexus.py"], capture_output=True, text=True
     ).stdout.strip().splitlines()
     running = [r for r in running if "--check" not in r and "python" in r]
-    line(bool(running), "Nexus esta rodando agora",
-         "Nao ha nenhum Nexus em execucao: o Scroll Lock nao tem quem ouvir.")
+    if running:
+        print("  [OK]     Processo do NEXUS encontrado")
+        for entry in running:
+            info(entry[:110])
+    else:
+        info("NEXUS nao esta rodando no momento. O autoteste nao inicia o assistente.")
 
     for entry in running:
         info(entry[:110])
@@ -3953,7 +3957,7 @@ def run_self_check():
     log_file = Path.home() / ".cache" / "nexus" / "nexus.log"
 
     if log_file.exists():
-        info(f"Ultimas linhas de {log_file}:")
+        info(f"Ultimas linhas do log de inicializacoes anteriores/atuais: {log_file}")
 
         for text in log_file.read_text(errors="replace").splitlines()[-8:]:
             print("           | " + text[:120])
@@ -3961,8 +3965,10 @@ def run_self_check():
         info("Ainda nao existe log do inicio automatico.")
 
     section("9. Bandeja do sistema")
-    line(QSystemTrayIcon.isSystemTrayAvailable(), "Bandeja disponivel",
-         "Sem bandeja o Nexus fica so minimizado.")
+    if QSystemTrayIcon.isSystemTrayAvailable():
+        print("  [OK]     Bandeja disponivel")
+    else:
+        info("Bandeja do sistema indisponivel neste ambiente grafico (recurso opcional).")
 
     print()
 
