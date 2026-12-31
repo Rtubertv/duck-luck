@@ -172,6 +172,7 @@ assistente: agenda arrumada pra voce ignorar
 usuario: e vou mesmo, obrigado
 
 COMPORTAMENTO:
+- se o usuario te mandar ou pedir algo nunca fale que voce vai fazer, apenas faça.
 - sempre ajude o usuario
 - nem sempre o usuario vai te usar pra alguma coisa, as vezes pode ser so rpa conversar
 - seja 100% sincero com o usuario
@@ -202,6 +203,7 @@ CONTINUIDADE DE CONTEXTO:
 - Antes de responder, monte mentalmente o pedido completo usando o contexto disponível.
 
 ESTRATÉGIA DE RACIOCÍNIO:
+- sempre quando o usuario te falar algo voce deve refletir se voce precisa ou nao usar uma ferramenta.
 - sempre que voce pesquisar algo, pesquise ate ter resultados o suficiente e apenas o que o usuario pediu, exemplo positivo:
 
 usuario: pesquise sobre minecraft
@@ -1962,7 +1964,52 @@ class ChatWorker(QThread):
 
         return self.final_answer(content)
 
+    @staticmethod
+    def _is_action_request(text):
+        text = (text or "").strip().lower()
+
+        if not text:
+            return False
+
+        # Evita tratar perguntas explicativas como ordens de execução.
+        if re.match(
+            r"^(como|o que e|o que é|qual e|qual é|por que|porque|"
+            r"me explica|explique|me ensina|ensine)\\b",
+            text
+        ):
+            return False
+
+        if re.search(r"\\bfaz sentido\\b", text):
+            return False
+
+        action_words = (
+            r"\\b(cria|crie|criar|faz|faca|faça|"
+            r"edita|edite|editar|corrige|corrija|corrigir|"
+            r"arruma|arrume|arrumar|"
+            r"abre|abra|abrir|fecha|feche|fechar|"
+            r"executa|execute|executar|roda|rode|rodar|"
+            r"instala|instale|instalar|"
+            r"pesquisa|pesquise|pesquisar|"
+            r"procura|procure|procurar|busca|busque|buscar|"
+            r"consulta|consulte|consultar|"
+            r"envia|envie|enviar|manda|mande|mandar|"
+            r"adiciona|adicione|adicionar|"
+            r"remove|remova|remover|apaga|apague|apagar|"
+            r"atualiza|atualize|atualizar|"
+            r"salva|salve|salvar|"
+            r"lista|liste|listar|"
+            r"leia|ler|le|mostra|mostre|mostrar|"
+            r"verifica|verifique|verificar|"
+            r"confere|confira|conferir|"
+            r"baixa|baixe|baixar|"
+            r"altera|altere|alterar|muda|mude|mudar)\\b"
+        )
+
+        return bool(re.search(action_words, text))
+
     def agent_loop(self, messages):
+
+        retried_action = False
 
         for step in range(1, MAX_AGENT_STEPS + 1):
 
@@ -1972,6 +2019,40 @@ class ChatWorker(QThread):
 
             if not tool_calls:
                 answer = self.final_answer(content)
+
+                # Se o usuário pediu uma ação, mas o modelo só respondeu
+                # em texto, dá uma segunda oportunidade para usar ferramentas.
+                if (
+                    not retried_action
+                    and self._is_action_request(self.user_text)
+                ):
+                    if answer:
+                        messages.append({
+                            "role": "assistant",
+                            "content": answer
+                        })
+                        self.block_break.emit()
+
+                    messages.append({
+                        "role": "system",
+                        "content": (
+                            "ATENÇÃO: o usuário pediu uma ação concreta, "
+                            "mas você respondeu em texto sem executá-la. "
+                            "Reavalie o pedido e use a ferramenta disponível "
+                            "mais adequada. Confira os argumentos exigidos "
+                            "pelo esquema da ferramenta. Não invente que "
+                            "executou algo. Se nenhuma ferramenta puder "
+                            "realizar a ação, explique essa limitação. "
+                            "Não peça informações que já foram fornecidas."
+                        )
+                    })
+
+                    retried_action = True
+                    self.activity.emit(
+                        "O modelo respondeu sem executar a ação. "
+                        "Tentando novamente com as ferramentas disponíveis..."
+                    )
+                    continue
 
                 if not answer and step > 1:
                     answer = self.closing_summary(messages)
