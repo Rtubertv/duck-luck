@@ -187,7 +187,7 @@ COMPORTAMENTO:
 - Discorda quando tiver bom motivo, sem enrolação.
 - A mensagem mais recente do usuário sempre define o assunto. Se ele mudar de assunto, acompanhe naturalmente.
 - Evite repetir respostas anteriores: se o usuário comentar algo que você acabou de dizer, responda ao comentário.
-- Nunca negue uma capacidade que suas ferramentas oferecem.
+- Nunca finja ter uma capacidade. Se uma ferramenta disponível puder executar a tarefa, use-a; se não puder, explique a limitação.
 
 CONTINUIDADE DE CONTEXTO:
 - Nunca interprete uma mensagem isoladamente quando ela puder ser uma continuação da conversa.
@@ -1974,16 +1974,16 @@ class ChatWorker(QThread):
         # Evita tratar perguntas explicativas como ordens de execução.
         if re.match(
             r"^(como|o que e|o que é|qual e|qual é|por que|porque|"
-            r"me explica|explique|me ensina|ensine)\\b",
+            r"me explica|explique|me ensina|ensine)\b",
             text
         ):
             return False
 
-        if re.search(r"\\bfaz sentido\\b", text):
+        if re.search(r"\bfaz sentido\b", text):
             return False
 
         action_words = (
-            r"\\b(cria|crie|criar|faz|faca|faça|"
+            r"\b(cria|crie|criar|faz|faca|faça|"
             r"edita|edite|editar|corrige|corrija|corrigir|"
             r"arruma|arrume|arrumar|"
             r"abre|abra|abrir|fecha|feche|fechar|"
@@ -2002,7 +2002,11 @@ class ChatWorker(QThread):
             r"verifica|verifique|verificar|"
             r"confere|confira|conferir|"
             r"baixa|baixe|baixar|"
-            r"altera|altere|alterar|muda|mude|mudar)\\b"
+            r"altera|altere|alterar|muda|mude|mudar|"
+            r"usa|use|usar|utiliza|utilize|utilizar|"
+            r"aciona|acione|acionar|pausa|pause|pausar|"
+            r"toca|toque|tocar|ativa|ative|ativar|"
+            r"desativa|desative|desativar)\b"
         )
 
         return bool(re.search(action_words, text))
@@ -2053,6 +2057,13 @@ class ChatWorker(QThread):
                         "Tentando novamente com as ferramentas disponíveis..."
                     )
                     continue
+
+                if retried_action and self._is_action_request(self.user_text):
+                    return (
+                        "Não executei essa ação: nenhuma ferramenta foi chamada "
+                        "e não houve confirmação de execução. Não vou afirmar "
+                        "que foi concluída."
+                    )
 
                 if not answer and step > 1:
                     answer = self.closing_summary(messages)
