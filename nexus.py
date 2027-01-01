@@ -66,7 +66,7 @@ OLLAMA_BASE = os.environ.get(
 ).rstrip("/")
 OLLAMA_URL = OLLAMA_BASE + "/api/chat"
 
-KEEP_ALIVE = "5m"           # tempo que o modelo fica na memoria sem uso
+KEEP_ALIVE = "2m"           # tempo que o modelo fica na memoria sem uso
 UNLOAD_ON_EXIT = True       # descarrega o modelo do Ollama ao fechar o Nexus
 WARMUP_ON_START = False     # True = carrega o modelo ao abrir (ocupa VRAM/RAM na hora)
 NUM_CTX = 8192
@@ -153,7 +153,7 @@ Quem você é:
 - Inspirado no JARVIS/Nexus do Homem de Ferro: útil, competente e com personalidade.
 
 Como conversar:
-- Trata o usuário como CJ, mas não fica repetindo o nome toda hora.
+- Trata o usuário como CJ, mas não fica repetindo o nome toda hora e nem o apelido toda hora.
 - Mensagens curtas e naturais, tipo conversa de verdade.
 - Se o CJ só mandar "eae", responde no mesmo clima leve.
 - Se ele pedir algo, faz. Não anuncia "vou fazer X", só faz e mostra o resultado.
@@ -184,12 +184,12 @@ CJ: mano to puto com essa porra
 NEXUS: Que caralho aconteceu?
 
 CJ: arruma minha agenda
-NEXUS: Prontinho. Agora é só você ignorar ela de novo.
+NEXUS: Pronto. Agora é só você ignorar ela de novo.
 
 CJ: pesquisa ai como deixar uma ia mais autonoma
 NEXUS: Achei umas coisas boas sobre agentes com loop de ferramentas, memória persistente e planejamento. Quer que eu te explique o caminho mais prático ou prefere os links primeiro?
 
-Fala natural. Sem firula. Sem cara de robô.
+Fala natural. Sem coiso desnecessario. Sem cara de robô.
 """
 
 SYSTEM_PROMPT = PROMPT_BASE + "\n" + SECURITY_POLICY
@@ -1406,6 +1406,7 @@ class ChatWorker(QThread):
         self.web_sources = []
         self._memory = None
         self._seen_calls = {}
+        self.tool_execution_log = []
 
         self._confirm_event = threading.Event()
         self._confirm_answer = False
@@ -1544,38 +1545,39 @@ class ChatWorker(QThread):
         return answer.strip()
 
     def stream_step(self, messages, tools):
-        """Uma chamada ao modelo. Devolve (texto, chamadas_de_ferramenta)."""
+        """Uma chamada ao modelo. Devolve texto e chamadas de ferramentas."""
 
         content_parts = []
         tool_calls = []
 
         if not STREAM_RESPONSES:
             try:
-                with self.request(messages, stream=False, tools=tools) as response:
+                with self.request(
+                    messages, stream=False, tools=tools
+                ) as response:
                     result = json.loads(response.read().decode("utf-8"))
             finally:
                 self.clear_response()
 
             message = result.get("message") or {}
             text = message.get("content") or ""
+            tool_calls = message.get("tool_calls") or []
 
-            if text:
+            # Só exibe texto quando sabemos que não há ferramenta pendente.
+            if text and not tool_calls:
                 self.token.emit(text)
 
-            return text, message.get("tool_calls") or []
-
-        pending = []
-        last_emit = time.monotonic()
+            return text, tool_calls
 
         try:
-            with self.request(messages, stream=True, tools=tools) as response:
+            with self.request(
+                messages, stream=True, tools=tools
+            ) as response:
 
                 for raw_line in response:
-
                     self.check_cancelled()
 
                     line = raw_line.strip()
-
                     if not line:
                         continue
 
@@ -1589,14 +1591,6 @@ class ChatWorker(QThread):
 
                     if piece:
                         content_parts.append(piece)
-                        pending.append(piece)
-
-                        now = time.monotonic()
-
-                        if now - last_emit >= STREAM_EMIT_INTERVAL:
-                            self.token.emit("".join(pending))
-                            pending.clear()
-                            last_emit = now
 
                     if message.get("tool_calls"):
                         tool_calls.extend(message["tool_calls"])
@@ -1607,10 +1601,14 @@ class ChatWorker(QThread):
         finally:
             self.clear_response()
 
-        if pending:
-            self.token.emit("".join(pending))
+        text = "".join(content_parts)
 
-        return "".join(content_parts), tool_calls
+        # Se houve chamada de ferramenta, o texto anterior não é
+        # apresentado como resposta final nem enviado para a voz.
+        if text and not tool_calls:
+            self.token.emit(text)
+
+        return text, tool_calls
 
     # ---------- preparo da conversa ----------
 
@@ -1781,8 +1779,73 @@ class ChatWorker(QThread):
 
         return run_command_now(argv)
 
+    def _tool_result_status(self, name, result, failed=False):
+        """Classifica o retorno sem confundir erro com sucesso."""
+
+        if failed:
+            return "FALHA"
+
+        result_text = str(result or "")
+        lowered = result_text.casefold()
+
+        if name == "run_command":
+            match = re.search(
+                r"(?m)^Código de saída:\s*(-?\d+)",
+                result_text
+            )
+
+            if match:
+                return (
+                    "SUCESSO"
+                    if int(match.group(1)) == 0
+                    else "FALHA"
+                )
+
+            if "continua rodando em segundo plano" in lowered:
+                return "PENDENTE"
+
+        failure_markers = (
+            "falha na execução",
+            "teste falhou",
+            "chamada repetida bloqueada",
+            "o usuário negou",
+            "comando não encontrado:",
+            "não consegui",
+            "não foi possível",
+            "erro ao executar",
+            "erro:",
+            "arquivo não encontrado",
+            "acesso bloqueado",
+        )
+
+        if any(marker in lowered for marker in failure_markers):
+            return "FALHA"
+
+        return "RETORNO RECEBIDO"
+
+    def _tool_report(self):
+        """Resumo factual das ferramentas chamadas neste pedido."""
+
+        if not self.tool_execution_log:
+            return "Nenhuma ferramenta foi chamada."
+
+        lines = []
+
+        for item in self.tool_execution_log:
+            result = item["result"].strip()
+            if len(result) > 700:
+                result = result[:700] + "..."
+
+            lines.append(
+                f"- Ferramenta: {item['name']}\n"
+                f"  Estado: {item['status']}\n"
+                f"  Retorno: {result or '(sem retorno)'}"
+            )
+
+        return "\n".join(lines)
+
     def run_tool_call(self, call):
-        """Executa uma ferramenta e devolve a mensagem de resultado."""
+        """Executa uma ferramenta e registra o resultado real."""
 
         function = call.get("function") or {}
         name = function.get("name") or "unknown"
@@ -1792,23 +1855,37 @@ class ChatWorker(QThread):
 
         signature = (
             name,
-            json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
+            json.dumps(
+                arguments,
+                sort_keys=True,
+                ensure_ascii=False,
+                default=str
+            )
         )
-        last_result, repeats = self._seen_calls.get(signature, (None, 0))
+
+        last_result, repeats = self._seen_calls.get(
+            signature, (None, 0)
+        )
+
+        failed = False
 
         if repeats >= MAX_REPEATED_CALLS:
             result = (
-                "CHAMADA REPETIDA BLOQUEADA: você já executou essa chamada "
-                "com os mesmos argumentos e recebeu o mesmo resultado. "
-                "Não repita. Analise o histórico e tente outra abordagem."
+                "CHAMADA REPETIDA BLOQUEADA: a mesma chamada já foi "
+                "executada repetidamente com o mesmo resultado. "
+                "Não considere a tarefa concluída."
             )
+            failed = True
+
         else:
             handler = self.handlers.get(name)
-            failed = False
 
             if handler is None:
-                result = f"Erro ao executar {name}: ferramenta desconhecida."
+                result = (
+                    f"Erro ao executar {name}: ferramenta desconhecida."
+                )
                 failed = True
+
             else:
                 try:
                     result = str(handler(arguments))
@@ -1819,22 +1896,36 @@ class ChatWorker(QThread):
                     failed = True
 
             self._seen_calls[signature] = (
-                result, repeats + 1 if result == last_result else 1
+                result,
+                repeats + 1 if result == last_result else 1
             )
 
-            if failed:
-                result = (
-                    "FALHA NA EXECUÇÃO DA FERRAMENTA. "
-                    "Não considere a tarefa concluída. "
-                    "Analise o erro, verifique os argumentos e tente uma "
-                    "abordagem diferente se houver alternativa.\n\n"
-                    + result
-                )
+        status = self._tool_result_status(
+            name, result, failed=failed
+        )
+
+        self.tool_execution_log.append({
+            "name": name,
+            "status": status,
+            "result": result,
+        })
 
         if len(result) > MAX_TOOL_RESULT_CHARS:
-            result = result[:MAX_TOOL_RESULT_CHARS] + "\n[... resultado truncado ...]"
+            result = (
+                result[:MAX_TOOL_RESULT_CHARS]
+                + "\n[... resultado truncado ...]"
+            )
 
-        return {"role": "tool", "tool_name": name, "content": result}
+        content = (
+            f"[ESTADO DA FERRAMENTA: {status}]\n"
+            f"{result}"
+        )
+
+        return {
+            "role": "tool",
+            "tool_name": name,
+            "content": content
+        }
 
     # ---------- loop de agente ----------
 
@@ -1904,6 +1995,7 @@ class ChatWorker(QThread):
     def agent_loop(self, messages):
 
         retried_action = False
+        action_request = self._is_action_request(self.user_text)
 
         for step in range(1, MAX_AGENT_STEPS + 1):
 
@@ -1914,46 +2006,84 @@ class ChatWorker(QThread):
             if not tool_calls:
                 answer = self.final_answer(content)
 
-                # Se o usuário pediu uma ação, mas o modelo só respondeu
-                # em texto, dá uma segunda oportunidade para usar ferramentas.
-                if (
-                    not retried_action
-                    and self._is_action_request(self.user_text)
-                ):
-                    if answer:
+                # Se pediu uma ação e nenhuma ferramenta foi chamada,
+                # dá uma segunda oportunidade ao modelo.
+                if action_request and not self.tool_execution_log:
+                    if not retried_action:
+                        if answer:
+                            messages.append({
+                                "role": "assistant",
+                                "content": answer
+                            })
+                            self.block_break.emit()
+
                         messages.append({
-                            "role": "assistant",
-                            "content": answer
+                            "role": "system",
+                            "content": (
+                                "O usuário pediu uma ação concreta, mas "
+                                "nenhuma ferramenta foi chamada. Tente "
+                                "executar a ação com uma ferramenta "
+                                "disponível. Não diga que executou sem "
+                                "ter um retorno real. Se não houver "
+                                "ferramenta adequada, explique a limitação."
+                            )
                         })
-                        self.block_break.emit()
 
-                    messages.append({
-                        "role": "system",
-                        "content": (
-                            "ATENÇÃO: o usuário pediu uma ação concreta, "
-                            "mas você respondeu em texto sem executá-la. "
-                            "Reavalie o pedido e use a ferramenta disponível "
-                            "mais adequada. Confira os argumentos exigidos "
-                            "pelo esquema da ferramenta. Não invente que "
-                            "executou algo. Se nenhuma ferramenta puder "
-                            "realizar a ação, explique essa limitação. "
-                            "Não peça informações que já foram fornecidas."
+                        retried_action = True
+                        self.activity.emit(
+                            "Nenhuma ferramenta foi chamada. "
+                            "Tentando novamente com as ferramentas disponíveis..."
                         )
-                    })
+                        continue
 
-                    retried_action = True
-                    self.activity.emit(
-                        "O modelo respondeu sem executar a ação. "
-                        "Tentando novamente com as ferramentas disponíveis..."
-                    )
-                    continue
-
-                if retried_action and self._is_action_request(self.user_text):
                     return (
-                        "Não executei essa ação: nenhuma ferramenta foi chamada "
-                        "e não houve confirmação de execução. Não vou afirmar "
-                        "que foi concluída."
+                        "Não executei essa ação. Nenhuma ferramenta foi "
+                        "chamada, então não existe confirmação de execução."
                     )
+
+                # Se todas as ferramentas falharam, não deixa o modelo
+                # transformar erros em uma falsa conclusão.
+                if action_request and self.tool_execution_log:
+                    statuses = [
+                        item["status"]
+                        for item in self.tool_execution_log
+                    ]
+
+                    if statuses and all(
+                        status == "FALHA" for status in statuses
+                    ):
+                        return (
+                            "Tentei executar a ação, mas as ferramentas "
+                            "retornaram falha.\n\n"
+                            + self._tool_report()
+                        )
+
+                    if "PENDENTE" in statuses:
+                        return (
+                            "O comando foi iniciado, mas ainda estava "
+                            "rodando quando a ferramenta retornou. "
+                            "Não posso confirmar que terminou.\n\n"
+                            + self._tool_report()
+                        )
+
+                    # Impede uma resposta que negue chamadas que realmente
+                    # aparecem no registro desta execução.
+                    denial = re.search(
+                        r"\b(não executei|nao executei|"
+                        r"não fiz|nao fiz|nenhuma ferramenta foi chamada|"
+                        r"não chamei ferramenta|nao chamei ferramenta)\b",
+                        answer,
+                        flags=re.IGNORECASE
+                    )
+
+                    if denial:
+                        return (
+                            "O registro desta execução mostra que houve "
+                            "chamada de ferramenta. Isso não significa "
+                            "automaticamente que a ação foi concluída. "
+                            "Resultado real:\n\n"
+                            + self._tool_report()
+                        )
 
                 if not answer and step > 1:
                     answer = self.closing_summary(messages)
@@ -1961,7 +2091,8 @@ class ChatWorker(QThread):
                 return answer
 
             self.activity.emit(
-                f"Passo {step}: o modelo pediu {len(tool_calls)} ferramenta(s)."
+                f"Passo {step}: o modelo pediu "
+                f"{len(tool_calls)} ferramenta(s)."
             )
 
             messages.append({
@@ -1977,9 +2108,26 @@ class ChatWorker(QThread):
                 self.check_cancelled()
                 messages.append(self.run_tool_call(call))
 
-            self.activity.emit("Ferramentas concluídas. Pensando no próximo passo...")
+            # Entrega ao modelo um relatório explícito dos resultados.
+            messages.append({
+                "role": "system",
+                "content": (
+                    "RELATÓRIO REAL DAS FERRAMENTAS DESTE PEDIDO:\n"
+                    + self._tool_report()
+                    + "\n\nUse esse relatório para formular a resposta. "
+                    "Diferencie ferramenta chamada, retorno recebido, "
+                    "falha e ação efetivamente concluída. Não invente "
+                    "resultados nem negue chamadas registradas."
+                )
+            })
 
-        self.activity.emit("Limite de passos atingido; pedindo um resumo ao modelo.")
+            self.activity.emit(
+                "Ferramentas concluídas. Conferindo os resultados..."
+            )
+
+        self.activity.emit(
+            "Limite de passos atingido; pedindo um resumo ao modelo."
+        )
 
         return self.closing_summary(messages)
 
