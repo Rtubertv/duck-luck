@@ -15,6 +15,7 @@ O que muda nesta versao:
 """
 
 import ast
+import contextlib
 import fcntl
 import gc
 import html
@@ -193,6 +194,8 @@ Fala natural. Sem coiso desnecessario. Sem cara de robô.
 """
 
 SYSTEM_PROMPT = PROMPT_BASE + "\n" + SECURITY_POLICY
+
+SYSTEM_PROMPT += '\nREGRAS DE COMUNICAÇÃO SOBRE FERRAMENTAS:\n- Se nenhuma ferramenta for necessária, responda diretamente ao usuário.\n- NUNCA anuncie que não usou ferramentas ou que nenhuma ferramenta foi chamada.\n- Não diga coisas como "não precisei usar ferramentas", "não consultei ferramentas" ou equivalentes.\n- Se usar ferramentas, mencione isso somente quando for relevante para explicar o resultado.\n- Relate apenas ações realmente executadas e resultados realmente recebidos.\n- Nunca diga que uma ação foi concluída se a ferramenta não confirmou o sucesso.\n'
 
 
 # ==================================================
@@ -940,8 +943,17 @@ class SystemMonitorWatcher:
         self.last_alert = {}
         self.timer = QTimer(parent)
         self.timer.setInterval(MONITOR_INTERVAL_SECONDS * 1000)
-        self.timer.timeout.connect(self.check)
+        self.timer.timeout.connect(self._check_in_background)
+        self._thread = None
         self.timer.start()
+
+    def _check_in_background(self):
+        # nvidia-smi pode demorar: fora da thread da interface.
+        if self._thread is not None and self._thread.is_alive():
+            return
+
+        self._thread = threading.Thread(target=self.check, daemon=True)
+        self._thread.start()
 
     def stop(self):
         if self.timer.isActive():
@@ -1125,8 +1137,59 @@ def clean_for_speech(text):
     return re.sub(r"\s+", " ", text).strip()
 
 
+# Impede o pre-carregamento da Gemma enquanto uma imagem esta sendo gerada.
+GPU_LOCK = threading.Lock()
+
+
+# Comandos de midia simples: rodam direto, sem passar pelo modelo.
+_MEDIA_COMMAND = re.compile(
+    r"(?:(?:eae|ei|ow?|nexus)[ ,]+)*"
+    r"(?P<verb>pausa|pause|pausar|despausa|despause|continua|volta a tocar|"
+    r"pula|passa|pr[oó]xima)"
+    r"(?:[ ]+(?:a|o|essa|esse|minha|meu|de))*"
+    r"[ ]+(?P<what>m[uú]sica|som|v[ií]deo)"
+    r"(?:[ ]+(?:a[ií]|nexus|pra mim|por favor|pfv))*[ .!]*",
+    re.IGNORECASE
+)
+
+
+def run_media_command(text):
+    """Devolve a resposta se for um comando de midia, senao None."""
+
+    match = _MEDIA_COMMAND.fullmatch((text or "").strip())
+
+    if not match:
+        return None
+
+    verb = match.group("verb").lower()
+
+    if verb.startswith("paus"):
+        action, done = "pause", "Pausado."
+    elif verb.startswith(("despaus", "continua", "volta")):
+        action, done = "play", "Voltou a tocar."
+    else:
+        action, done = "next", "Pulei."
+
+    try:
+        result = subprocess.run(
+            ["playerctl", action], capture_output=True, text=True, timeout=3
+        )
+    except FileNotFoundError:
+        return "O playerctl não tá instalado: sudo apt install playerctl"
+    except subprocess.TimeoutExpired:
+        return "O player não respondeu."
+
+    if result.returncode != 0:
+        return "Não consegui: " + (result.stderr.strip() or "nenhum player encontrado.")
+
+    return done
+
+
 def warm_up_model():
     """Carrega o modelo no Ollama em segundo plano (primeira resposta mais rapida)."""
+
+    if not GPU_LOCK.acquire(blocking=False):
+        return
 
     try:
         body = json.dumps({
@@ -1144,6 +1207,9 @@ def warm_up_model():
 
     except Exception as error:
         print(f"[NEXUS] Pré-carregamento do modelo falhou: {error}", file=sys.stderr)
+
+    finally:
+        GPU_LOCK.release()
 
 
 def unload_model():
@@ -1172,6 +1238,117 @@ def unload_model():
 
     except Exception as error:
         print(f"[NEXUS] Nao consegui descarregar o modelo: {error}", file=sys.stderr)
+
+
+
+def release_ollama_for_image_generation():
+    """Descarrega a Gemma antes de iniciar uma geração de imagem."""
+
+    try:
+        body = {
+            "model": MODEL,
+            "keep_alive": 0,
+            "stream": False
+        }
+
+        request = urllib.request.Request(
+            OLLAMA_BASE + "/api/generate",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"}
+        )
+
+        with urllib.request.urlopen(request, timeout=30) as response:
+            response.read()
+
+        # Confirma que o modelo realmente saiu da lista de modelos carregados.
+        deadline = time.monotonic() + 15
+
+        while time.monotonic() < deadline:
+            request = urllib.request.Request(OLLAMA_BASE + "/api/ps")
+
+            with urllib.request.urlopen(request, timeout=5) as response:
+                data = json.loads(response.read().decode("utf-8"))
+
+            loaded = any(
+                (item.get("name") or item.get("model")) == MODEL
+                for item in data.get("models", [])
+            )
+
+            if not loaded:
+                return True
+
+            time.sleep(0.25)
+
+        print(
+            "[NEXUS] A Gemma continuou carregada após o pedido de descarga.",
+            file=sys.stderr
+        )
+        return False
+
+    except Exception as error:
+        print(
+            f"[NEXUS] Não consegui liberar a memória do Ollama: {error}",
+            file=sys.stderr
+        )
+        return False
+
+
+COMFYUI_BASE = os.environ.get(
+    "NEXUS_COMFYUI_URL", "http://127.0.0.1:8188"
+).rstrip("/")
+COMFYUI_RELEASE_TIMEOUT = 30
+COMFYUI_IDLE_VRAM = 1024 ** 3   # reserva do PyTorch aceita como "liberado"
+
+
+def _comfyui_json(path):
+    with urllib.request.urlopen(COMFYUI_BASE + path, timeout=5) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def release_comfyui_after_image_generation(cancel_event=None):
+    """Pede a liberacao ao ComfyUI e espera a VRAM realmente baixar."""
+
+    try:
+        request = urllib.request.Request(
+            COMFYUI_BASE + "/free",
+            data=json.dumps(
+                {"unload_models": True, "free_memory": True}
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json"}
+        )
+
+        with urllib.request.urlopen(request, timeout=10) as response:
+            response.read()
+
+        # O /free so agenda a limpeza: e preciso conferir depois.
+        deadline = time.monotonic() + COMFYUI_RELEASE_TIMEOUT
+
+        while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+
+            time.sleep(0.5)
+            queue_state = _comfyui_json("/queue")
+
+            if queue_state.get("queue_running") or queue_state.get("queue_pending"):
+                continue
+
+            devices = _comfyui_json("/system_stats").get("devices", [])
+
+            if all(
+                d.get("torch_vram_total", 0) <= COMFYUI_IDLE_VRAM
+                for d in devices
+            ):
+                return True
+
+        return False
+
+    except Exception as error:
+        print(
+            f"[NEXUS] Não consegui liberar a memória do ComfyUI: {error}",
+            file=sys.stderr
+        )
+        return False
 
 
 def _run_quiet(argv, timeout=3):
@@ -1544,6 +1721,63 @@ class ChatWorker(QThread):
 
         return answer.strip()
 
+    def parse_text_tool_call(self, text):
+        """Converte uma chamada textual explícita em chamada de ferramenta segura."""
+        import json
+        import re
+
+        match = re.fullmatch(
+            r"\s*<execute_tool>\s*(.*?)\s*</execute_tool>\s*",
+            text or "",
+            flags=re.DOTALL | re.IGNORECASE
+        )
+        if not match:
+            return []
+
+        try:
+            tree = ast.parse(match.group(1).strip(), mode="eval")
+            call = tree.body
+
+            if not isinstance(call, ast.Call):
+                return []
+            if not isinstance(call.func, ast.Name):
+                return []
+            if call.args:
+                return []
+
+            name = call.func.id
+            definitions = {
+                item["function"]["name"]: item["function"]
+                for item in TOOLS
+                if item.get("type") == "function"
+            }
+
+            definition = definitions.get(name)
+            if definition is None or name not in self.handlers:
+                return []
+
+            parameters = definition.get("parameters", {}).get("properties", {})
+            arguments = {}
+
+            for keyword in call.keywords:
+                if keyword.arg is None or keyword.arg not in parameters:
+                    return []
+                arguments[keyword.arg] = ast.literal_eval(keyword.value)
+
+            required = definition.get("parameters", {}).get("required", [])
+            if any(key not in arguments for key in required):
+                return []
+
+            return [{
+                "function": {
+                    "name": name,
+                    "arguments": json.dumps(arguments, ensure_ascii=False)
+                }
+            }]
+
+        except (SyntaxError, ValueError, TypeError):
+            return []
+
     def stream_step(self, messages, tools):
         """Uma chamada ao modelo. Devolve texto e chamadas de ferramentas."""
 
@@ -1562,6 +1796,10 @@ class ChatWorker(QThread):
             message = result.get("message") or {}
             text = message.get("content") or ""
             tool_calls = message.get("tool_calls") or []
+            if not tool_calls:
+                tool_calls = self.parse_text_tool_call(text)
+                if tool_calls:
+                    text = ""
 
             # Só exibe texto quando sabemos que não há ferramenta pendente.
             if text and not tool_calls:
@@ -1602,6 +1840,11 @@ class ChatWorker(QThread):
             self.clear_response()
 
         text = "".join(content_parts)
+
+        if not tool_calls:
+            tool_calls = self.parse_text_tool_call(text)
+            if tool_calls:
+                text = ""
 
         # Se houve chamada de ferramenta, o texto anterior não é
         # apresentado como resposta final nem enviado para a voz.
@@ -1887,13 +2130,45 @@ class ChatWorker(QThread):
                 failed = True
 
             else:
-                try:
-                    result = str(handler(arguments))
-                except InterruptedError:
-                    raise
-                except Exception as error:
-                    result = f"Erro ao executar {name}: {error}"
-                    failed = True
+                guard = (
+                    GPU_LOCK if name == "generate_image"
+                    else contextlib.nullcontext()
+                )
+
+                with guard:
+                    try:
+                        if name == "generate_image":
+                            self.activity.emit(
+                                "Liberando memória da GPU para o gerador..."
+                            )
+                            if not release_ollama_for_image_generation():
+                                raise RuntimeError(
+                                    "Não consegui confirmar que a Gemma foi "
+                                    "descarregada. Geração interrompida para "
+                                    "evitar conflito de memória."
+                                )
+
+                        result = str(handler(arguments))
+
+                    except InterruptedError:
+                        raise
+
+                    except Exception as error:
+                        result = f"Erro ao executar {name}: {error}"
+                        failed = True
+
+                    finally:
+                        if name == "generate_image":
+                            self.activity.emit(
+                                "Liberando memória utilizada pelo ComfyUI..."
+                            )
+                            if not release_comfyui_after_image_generation(
+                                    self.cancel_event
+                            ):
+                                self.activity.emit(
+                                    "Aviso: o ComfyUI não confirmou a liberação "
+                                    "da memória."
+                                )
 
             self._seen_calls[signature] = (
                 result,
@@ -1957,6 +2232,11 @@ class ChatWorker(QThread):
             r"^(como|o que e|o que é|qual e|qual é|por que|porque|"
             r"me explica|explique|me ensina|ensine)\b",
             text
+        ):
+            return False
+
+        if text.endswith("?") and re.match(
+            r"^(tu |vc |voc[eê] )?(consegue|sabe|d[aá] pra|tem como)\b", text
         ):
             return False
 
@@ -2030,15 +2310,11 @@ class ChatWorker(QThread):
                         })
 
                         retried_action = True
-                        self.activity.emit(
-                            "Nenhuma ferramenta foi chamada. "
-                            "Tentando novamente com as ferramentas disponíveis..."
-                        )
                         continue
 
                     return (
-                        "Não executei essa ação. Nenhuma ferramenta foi "
-                        "chamada, então não existe confirmação de execução."
+                        "Não consegui executar essa ação: "
+                        "o modelo não produziu uma chamada válida."
                     )
 
                 # Se todas as ferramentas falharam, não deixa o modelo
@@ -3651,11 +3927,15 @@ class Nexus(QMainWindow):
         self.memory.save_message("user", text, self.active_session)
         self.messages.append({"role": "user", "content": text})
 
-        if text.lower().startswith("/lembrar "):
+        media_answer = run_media_command(text)
+
+        if media_answer is not None or text.lower().startswith("/lembrar "):
 
             content = text[9:].strip()
 
-            if content:
+            if media_answer is not None:
+                answer = media_answer
+            elif content:
                 self.memory.save_memory(content)
                 answer = "Informação armazenada na memória de longo prazo."
             else:
