@@ -1,0 +1,50 @@
+cp extension/content.js extension/content.js.bak
+
+cat > extension/content.js <<'EOF'
+function enviarPagina() {
+    const dados = {
+        url: location.href,
+        title: document.title,
+        text: document.body ? document.body.innerText : ""
+    };
+
+    chrome.runtime.sendMessage({
+        type: "JARVIS_PAGE",
+        data: dados
+    }, resposta => {
+        if (chrome.runtime.lastError) {
+            console.error("[JARVIS] Erro ao enviar página:", chrome.runtime.lastError.message);
+            return;
+        }
+
+        if (resposta && resposta.error) {
+            console.error("[JARVIS] Servidor recusou página:", resposta.error);
+        }
+    });
+}
+
+enviarPagina();
+
+let consultando = false;
+
+setInterval(() => {
+    if (consultando) return;
+
+    consultando = true;
+
+    chrome.runtime.sendMessage({
+        type: "JARVIS_POLL"
+    }, resposta => {
+        if (chrome.runtime.lastError) {
+            console.error("[JARVIS] Erro na consulta:", chrome.runtime.lastError.message);
+        } else if (resposta && resposta.error) {
+            console.error("[JARVIS] Erro recebido:", resposta.error);
+        } else if (resposta && resposta.action === "open_url") {
+            console.log("[JARVIS] Abertura confirmada:", resposta);
+        }
+
+        consultando = false;
+    });
+
+}, 1000);
+EOF

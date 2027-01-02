@@ -1,0 +1,74 @@
+const TOKEN = "JARVIS_BRAVE_2026_7f91c2a8d43e6b50";
+const SERVER = "http://127.0.0.1:8765";
+
+console.log("[JARVIS] Background iniciado.");
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+
+    if (message.type === "JARVIS_PAGE") {
+        fetch(`${SERVER}/page`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "X-JARVIS-Token": TOKEN
+            },
+            body: JSON.stringify(message.data)
+        })
+        .then(response => response.json())
+        .then(data => sendResponse(data))
+        .catch(error => {
+            console.error("[JARVIS] Erro ao enviar página:", error);
+            sendResponse({error: error.message});
+        });
+
+        return true;
+    }
+
+    if (message.type === "JARVIS_POLL") {
+        buscarComando()
+            .then(async data => {
+                if (data && data.action === "open_url") {
+                    console.log("[JARVIS] Comando recebido:", data);
+
+                    const aba = await chrome.tabs.create({
+                        url: data.url,
+                        active: true
+                    });
+
+                    console.log("[JARVIS] Aba criada:", aba.id, aba.url);
+
+                    return {
+                        ok: true,
+                        action: "open_url",
+                        tabId: aba.id
+                    };
+                }
+
+                return {ok: true, command: null};
+            })
+            .then(sendResponse)
+            .catch(error => {
+                console.error("[JARVIS] Erro ao processar comando:", error);
+                sendResponse({error: error.message});
+            });
+
+        return true;
+    }
+});
+
+async function buscarComando() {
+    const response = await fetch(`${SERVER}/next`, {
+        method: "GET",
+        headers: {
+            "X-JARVIS-Token": TOKEN
+        },
+        cache: "no-store"
+    });
+
+    if (!response.ok) {
+        throw new Error(`Erro do servidor: ${response.status}`);
+    }
+
+    const resultado = await response.json();
+    return resultado.command;
+}
